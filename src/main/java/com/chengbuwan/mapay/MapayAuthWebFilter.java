@@ -12,6 +12,10 @@ import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.AuthenticationTrustResolver;
+import org.springframework.security.authentication.AuthenticationTrustResolverImpl;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextImpl;
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken;
 import org.springframework.security.oauth2.core.user.DefaultOAuth2User;
@@ -26,9 +30,19 @@ import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilterChain;
 import org.springframework.web.util.HtmlUtils;
 import reactor.core.publisher.Mono;
+import run.halo.app.core.extension.UserConnection;
+import run.halo.app.extension.ConfigMap;
+import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.infra.ExternalUrlSupplier;
+import run.halo.app.infra.SystemSetting;
 import run.halo.app.plugin.ReactiveSettingFetcher;
 import run.halo.app.security.AuthenticationSecurityWebFilter;
+import tools.jackson.databind.json.JsonMapper;
+
+import static run.halo.app.extension.ExtensionUtil.defaultSort;
+import static run.halo.app.extension.ExtensionUtil.notDeleting;
+import static run.halo.app.extension.index.query.Queries.equal;
 
 /**
  * Authentication filter for Mapay aggregated login (WeChat / QQ / Alipay).
@@ -75,6 +89,23 @@ import run.halo.app.security.AuthenticationSecurityWebFilter;
  *
  * <p>Credentials are never logged and the Mapay request URL (which carries
  * the AppKey as a query parameter) is never logged.
+ *
+ * <p>Registration email gate (issue #2, since 1.3.0): Halo core's OAuth2
+ * registration ({@code OAuth2RegistrationService}) checks
+ * {@code allowRegistration} and the default role, but never checks
+ * {@code SystemSetting.User.mustVerifyEmailOnRegistration} — while the
+ * normal {@code /signup} flow requires a verified email code whenever that
+ * setting is on. Mapay never returns an email, so without a gate a visitor
+ * could create an account through aggregated login and skip the site's
+ * email verification entirely. The callback therefore refuses a brand-new
+ * social identity when the site requires email verification on
+ * registration: the token is never handed to Halo core, so no account is
+ * created, and the error page tells the visitor to register by email
+ * first and then bind the social account in the user center. The gate
+ * does not apply to a browser that is already logged in (binding a social
+ * account to its own Halo user) or to a social identity that is already
+ * bound (plain login). When the site does not require email verification,
+ * behaviour is unchanged.
  */
 @Slf4j
 @Component
@@ -152,9 +183,17 @@ public class MapayAuthWebFilter implements AuthenticationSecurityWebFilter {
 
     private final ReactiveSettingFetcher settingFetcher;
 
+    private final ReactiveExtensionClient extensionClient;
+
     private final ExternalUrlSupplier externalUrlSupplier;
 
     private final ServerSecurityContextRepository securityContextRepository;
+
+    /** Parses the system "user" setting group out of the system ConfigMap. */
+    private static final JsonMapper JSON_MAPPER = JsonMapper.builder().build();
+
+    /** Same "already logged in" test Halo core uses in its OAuth2 filter. */
+    private final AuthenticationTrustResolver trustResolver = new AuthenticationTrustResolverImpl();
 
     private final DefaultServerRedirectStrategy redirectStrategy = new DefaultServerRedirectStrategy();
 
@@ -294,9 +333,28 @@ public class MapayAuthWebFilter implements AuthenticationSecurityWebFilter {
                         + "或回到本站重新点一次绑定或登录。";
                     return renderErrorPage(exchange, "聚合登录失败", detail);
                 }
-                var token = buildToken(type, user);
-                return securityContextRepository.save(exchange, new SecurityContextImpl(token))
-                    .then(redirectToUserCenter(exchange, chain, token));
+                // Issue #2: when the site requires email verification on
+                // registration, a brand-new social identity must not be
+                // allowed to create an account — Mapay never returns an
+                // email, so the verification could never be satisfied.
+                // The gate runs before the token reaches Halo core, so no
+                // account is created for a refused login.
+                return gateAggregatedRegistration(exchange, type, user.getSocialUid())
+                    .flatMap(allowed -> {
+                        if (!allowed) {
+                            log.warn("Mapay login refused for provider {}: site requires "
+                                + "email verification on registration and this social "
+                                + "identity is not bound to any user yet", type);
+                            return renderErrorPage(exchange, "本站开启了注册邮箱验证",
+                                "本站注册需要验证邮箱，但聚合登录不提供邮箱、无法完成邮箱验证，"
+                                    + "所以不能直接用微信、QQ、支付宝注册新账号。"
+                                    + "请先用邮箱注册并验证一个账号，再到个人中心绑定微信、QQ、支付宝；"
+                                    + "已有账号的也可以先登录，再到个人中心绑定。");
+                        }
+                        var token = buildToken(type, user);
+                        return securityContextRepository.save(exchange, new SecurityContextImpl(token))
+                            .then(redirectToUserCenter(exchange, chain, token));
+                    });
             })
             .onErrorResume(e -> {
                 log.warn("Failed to handle Mapay callback for provider {}", type);
@@ -330,6 +388,86 @@ public class MapayAuthWebFilter implements AuthenticationSecurityWebFilter {
         }
         var principal = new DefaultOAuth2User(List.of(), attributes, "social_uid");
         return new OAuth2AuthenticationToken(principal, List.of(), type);
+    }
+
+    /**
+     * Decides whether this aggregated login may continue when the site
+     * requires email verification on registration (issue #2).
+     *
+     * <p>A browser that is already logged in is binding a social account to
+     * its own Halo user, not registering a new one, so the gate does not
+     * apply — detected exactly the way Halo core does it in
+     * {@code MapOAuth2AuthenticationFilter}: a non-OAuth2 authentication
+     * already present in the reactive security context. Otherwise, when the
+     * site requires email verification, only a social identity that is
+     * already bound to a Halo user may log in; a brand-new identity would
+     * create an account without any verified email, so it is refused.
+     * When the site does not require email verification, everything is
+     * allowed, exactly as before.
+     */
+    private Mono<Boolean> gateAggregatedRegistration(ServerWebExchange exchange,
+        String registrationId, String providerUserId) {
+        return ReactiveSecurityContextHolder.getContext()
+            .mapNotNull(SecurityContext::getAuthentication)
+            .filter(trustResolver::isAuthenticated)
+            .filter(auth -> !(auth instanceof OAuth2AuthenticationToken))
+            .hasElement()
+            .flatMap(loggedIn -> loggedIn
+                ? Mono.just(true)
+                : mustVerifyEmailOnRegistration()
+                    .flatMap(required -> required
+                        ? hasUserConnection(registrationId, providerUserId)
+                        : Mono.just(true)));
+    }
+
+    /**
+     * Reads the site's "verify email on registration" setting. The plugin's
+     * own {@code ReactiveSettingFetcher} only sees the plugin's ConfigMap,
+     * so the system setting is read straight from the system ConfigMap
+     * ({@code system}, JSON-merge-patched over {@code system-default} by
+     * Halo core — the same two ConfigMaps
+     * {@code DefaultSystemConfigFetcher} reads). Anything unreadable
+     * (missing ConfigMap, missing "user" group, unparsable JSON) fails open
+     * to {@code false}: the gate stays off and login behaves as before,
+     * instead of locking every social login out over a read error.
+     */
+    private Mono<Boolean> mustVerifyEmailOnRegistration() {
+        return userSettingJson()
+            .map(json -> {
+                try {
+                    return JSON_MAPPER.readValue(json, SystemSetting.User.class)
+                        .isMustVerifyEmailOnRegistration();
+                } catch (Exception e) {
+                    log.warn("Failed to parse system user setting, "
+                        + "treating email verification on registration as off");
+                    return false;
+                }
+            })
+            .defaultIfEmpty(false);
+    }
+
+    private Mono<String> userSettingJson() {
+        return extensionClient.fetch(ConfigMap.class, SystemSetting.SYSTEM_CONFIG)
+            .mapNotNull(configMap -> configMap.getData() == null
+                ? null : configMap.getData().get(SystemSetting.User.GROUP))
+            .switchIfEmpty(extensionClient
+                .fetch(ConfigMap.class, SystemSetting.SYSTEM_CONFIG_DEFAULT)
+                .mapNotNull(configMap -> configMap.getData() == null
+                    ? null : configMap.getData().get(SystemSetting.User.GROUP)));
+    }
+
+    /**
+     * Whether this social identity is already bound to a Halo user — the
+     * same lookup Halo core's {@code UserConnectionService} does.
+     */
+    private Mono<Boolean> hasUserConnection(String registrationId, String providerUserId) {
+        var listOptions = ListOptions.builder()
+            .andQuery(equal("spec.registrationId", registrationId))
+            .andQuery(equal("spec.providerUserId", providerUserId))
+            .andQuery(notDeleting())
+            .build();
+        return extensionClient.listAll(UserConnection.class, listOptions, defaultSort())
+            .hasElements();
     }
 
     /**
